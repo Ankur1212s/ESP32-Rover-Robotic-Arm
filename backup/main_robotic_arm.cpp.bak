@@ -1,0 +1,1034 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Wire.h>
+#include <Adafruit_PWMServoDriver.h>
+#include <Preferences.h>
+#include <math.h>
+
+// ==========================================
+// WIFI ACCESS POINT CONFIGURATION
+// ==========================================
+const char *ssid = "Robotic_Arm_ESP32";
+const char *password = "12345678";
+
+WebServer server(80);
+Adafruit_PWMServoDriver pwm = Adafruit_PWMServoDriver(0x40);
+Preferences prefs;
+
+// ==========================================
+// PCA9685 PIN ASSIGNMENTS
+// ==========================================
+uint8_t chShoulder = 10; // MG996R 360° (Joint 1 - Arm Lifter)
+uint8_t chBase     = 11; // MG996R 360° (Turntable)
+uint8_t chElbow    = 12; // MG996R 360° (Joint 2 - Elbow Lifter)
+uint8_t chGripper  = 13; // SG90   180° (Claw)
+
+#define SERVO_FREQ   50 
+#define US_MIN       600
+#define US_MAX       2400
+
+// Invert flags: ensures Right = Forward/Raise, Left = Reverse/Lower
+bool invBase              = false;
+bool invShoulder          = true; 
+bool invElbow             = true; 
+bool holdDirInverted      = false;
+bool holdDirElbowInverted = false;
+
+// ==========================================
+// CALIBRATION & ANGLE TRACKING (0° / 0° BASELINE)
+// ==========================================
+// Initialized to 0.0° and 0.0° as requested!
+float curShoulderAngle = 0.0f;
+float curElbowAngle    = 0.0f;
+
+// Calibration timing: ms per degree for return-to-zero movements
+float msPerDegShoulder = 6.5f;
+float msPerDegElbow    = 5.0f;
+
+// ==========================================
+// MAX SPEED OFFSETS (Proportional Smooth Speed)
+// ==========================================
+float maxSpeedBase     = 26.0f;
+float maxSpeedShoulder = 32.0f;
+float maxSpeedElbow    = 26.0f;
+
+// ==========================================
+// ACTIVE ANTI-GRAVITY COUNTER-TORQUE (STOPS SINKING / DRIFTING)
+// ==========================================
+float shoulderHoldPower = 20.0f;
+float elbowHoldPower    = 8.0f;
+
+// Claw (SG90: 0° - 160°)
+float minGripper    = 0.0f;
+float maxGripper    = 160.0f;
+float curGripper    = 30.0f;
+float targetGripper = 30.0f;
+float clawJogSpeed  = 0.0f;
+bool gripperAttached = false;
+bool allRelaxed     = false;
+
+// Jog Control State: Target & Smoothed Speeds (-1.0 to +1.0)
+float targetSpeed[16]   = {0.0f};
+float smoothedSpeed[16] = {0.0f};
+
+// Return-to-zero auto move state
+bool autoMovingShoulder = false;
+bool autoMovingElbow    = false;
+unsigned long autoStartTimeS = 0, autoDurationS = 0;
+unsigned long autoStartTimeE = 0, autoDurationE = 0;
+int autoDirS = 0, autoDirE = 0;
+
+unsigned long lastLoopUpdate  = 0;
+unsigned long lastHoldRefresh = 0;
+
+void setServoAngle(uint8_t channel, float angle) {
+  angle = constrain(angle, 0.0f, 180.0f);
+  float us = US_MIN + (angle / 180.0f) * (US_MAX - US_MIN);
+  float pulse = (us * 4096.0f) / 20000.0f;
+  pwm.setPWM(channel, 0, (uint16_t)pulse);
+}
+
+void detachServo(uint8_t channel) {
+  pwm.setPin(channel, 0, false);
+}
+
+// Calculate active anti-gravity holding angle for Shoulder
+float getShoulderHoldAngle() {
+  if (shoulderHoldPower < 0.5f || allRelaxed) return 90.0f;
+  int liftDir = invShoulder ? -1 : 1;
+  if (holdDirInverted) liftDir = -liftDir;
+  return constrain(90.0f + (liftDir * shoulderHoldPower), 0.0f, 180.0f);
+}
+
+// Calculate active anti-gravity holding angle for Elbow
+float getElbowHoldAngle() {
+  if (elbowHoldPower < 0.5f || allRelaxed) return 90.0f;
+  int liftDir = invElbow ? -1 : 1;
+  if (holdDirElbowInverted) liftDir = -liftDir;
+  return constrain(90.0f + (liftDir * elbowHoldPower), 0.0f, 180.0f);
+}
+
+void stopAllMotors() {
+  allRelaxed = true;
+  autoMovingShoulder = false;
+  autoMovingElbow    = false;
+  for (int i = 0; i < 16; i++) {
+    targetSpeed[i]   = 0.0f;
+    smoothedSpeed[i] = 0.0f;
+    setServoAngle(i, 90.0f);
+    detachServo(i);
+  }
+  clawJogSpeed = 0.0f;
+  gripperAttached = false;
+}
+
+void saveCalibrationZero() {
+  prefs.begin("arm_cfg", false);
+  prefs.putFloat("angS", 0.0f);
+  prefs.putFloat("angE", 0.0f);
+  prefs.end();
+}
+
+void loadSettings() {
+  prefs.begin("arm_cfg", false);
+  invBase              = prefs.getBool("inB", false);
+  invShoulder          = prefs.getBool("inS", true);
+  invElbow             = prefs.getBool("inE", true);
+  holdDirInverted      = prefs.getBool("hdInv", false);
+  holdDirElbowInverted = prefs.getBool("hdEInv", false);
+  shoulderHoldPower    = prefs.getFloat("shldH", 20.0f);
+  elbowHoldPower       = prefs.getFloat("elbH", 8.0f);
+
+  // Set calibrated baseline strictly to 0.0° and 0.0°!
+  curShoulderAngle     = 0.0f;
+  curElbowAngle        = 0.0f;
+  saveCalibrationZero();
+  prefs.end();
+}
+
+// ==========================================
+// WEB UI (SELF-CONTAINED HTML5 / CSS / JS)
+// ==========================================
+const char INDEX_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, maximum-scale=1.0">
+  <title>Robotic Arm Studio - Calibrated 0°/0°</title>
+  <style>
+    * { box-sizing: border-box; user-select: none; -webkit-user-select: none; margin: 0; padding: 0; }
+    body {
+      background: #0d1117;
+      color: #e6edf3;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      background: #161b22;
+      border-bottom: 1px solid #30363d;
+      padding: 10px 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    header h1 { font-size: 1.05rem; font-weight: 600; color: #58a6ff; }
+    .btn-estop {
+      background: #da3633;
+      border: 1px solid #f85149;
+      color: #fff;
+      padding: 6px 14px;
+      border-radius: 6px;
+      font-size: 0.8rem;
+      font-weight: bold;
+      cursor: pointer;
+    }
+    .btn-estop:active { background: #b62324; }
+
+    .container {
+      flex: 1;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      overflow-y: auto;
+    }
+
+    /* Calibrated Reference Bar */
+    .calib-bar {
+      background: #161b22;
+      border: 2px solid #58a6ff;
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      box-shadow: 0 0 10px rgba(88, 166, 255, 0.2);
+    }
+    .calib-info {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.82rem;
+    }
+    .btn-calib {
+      background: #21262d;
+      border: 1px solid #388bfd;
+      color: #58a6ff;
+      padding: 6px 10px;
+      border-radius: 6px;
+      font-size: 0.75rem;
+      font-weight: bold;
+      cursor: pointer;
+    }
+    .btn-calib:active { background: #388bfd; color: #fff; }
+    .btn-return {
+      background: #238636;
+      border-color: #2ea043;
+      color: #fff;
+    }
+    .btn-return:active { background: #1b6a2b; }
+
+    .joint-card {
+      background: #161b22;
+      border: 1px solid #30363d;
+      border-radius: 12px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .joint-card.active-card {
+      border: 1px solid #58a6ff;
+      box-shadow: 0 0 10px rgba(88, 166, 255, 0.15);
+    }
+    .joint-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.95rem;
+      font-weight: 600;
+    }
+    .angle-badge {
+      background: #0d1117;
+      border: 1px solid #388bfd;
+      color: #58a6ff;
+      padding: 3px 8px;
+      border-radius: 6px;
+      font-size: 0.85rem;
+      font-weight: bold;
+    }
+
+    /* Spring-Loaded Horizontal Slider Control */
+    .slider-box {
+      background: #0d1117;
+      border: 1px solid #30363d;
+      border-radius: 10px;
+      padding: 12px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .slider-labels {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.75rem;
+      font-weight: bold;
+    }
+    .spring-slider {
+      width: 100%;
+      height: 34px;
+      border-radius: 17px;
+      background: #21262d;
+      outline: none;
+      -webkit-appearance: none;
+      cursor: pointer;
+      touch-action: pan-y;
+      transition: background 0.2s;
+    }
+    .spring-slider::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      width: 44px;
+      height: 44px;
+      border-radius: 50%;
+      background: #58a6ff;
+      cursor: grab;
+      box-shadow: 0 0 10px rgba(88, 166, 255, 0.7);
+      transition: transform 0.1s;
+    }
+    .spring-slider:active::-webkit-slider-thumb {
+      transform: scale(1.15);
+      background: #79c0ff;
+    }
+
+    /* Anti-Gravity Counter-Torque Control */
+    .hold-box {
+      background: #0d1117;
+      border: 1px solid #30363d;
+      border-radius: 8px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .hold-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.78rem;
+      color: #8b949e;
+    }
+    .hold-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .btn-adj {
+      background: #21262d;
+      border: 1px solid #388bfd;
+      color: #58a6ff;
+      width: 30px;
+      height: 30px;
+      border-radius: 6px;
+      font-size: 1.1rem;
+      font-weight: bold;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .btn-adj:active { background: #388bfd; color: #fff; }
+    .hold-slider {
+      flex: 1;
+      height: 6px;
+      border-radius: 3px;
+      background: #21262d;
+      outline: none;
+      -webkit-appearance: none;
+    }
+    .hold-slider::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      background: #7ee787;
+      cursor: pointer;
+    }
+    .btn-invert-hold {
+      background: #21262d;
+      border: 1px solid #30363d;
+      color: #8b949e;
+      padding: 5px 8px;
+      border-radius: 6px;
+      font-size: 0.72rem;
+      cursor: pointer;
+    }
+    .btn-invert-hold:active { background: #30363d; }
+
+    .joint-footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.72rem;
+      color: #8b949e;
+      padding-top: 4px;
+      border-top: 1px dashed #21262d;
+      gap: 6px;
+    }
+    .btn-invert {
+      background: #21262d;
+      border: 1px solid #30363d;
+      color: #58a6ff;
+      padding: 6px 12px;
+      border-radius: 6px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-invert:active { background: #388bfd; color: #fff; }
+
+    /* Claw Preset Buttons */
+    .btn-action {
+      flex: 1;
+      padding: 9px 4px;
+      border-radius: 8px;
+      border: none;
+      font-size: 0.75rem;
+      font-weight: bold;
+      color: #fff;
+      cursor: pointer;
+    }
+    .btn-open  { background: #1f6feb; }
+    .btn-grip  { background: #238636; }
+    .btn-relax { background: #6e7681; }
+  </style>
+</head>
+<body>
+
+  <header>
+    <h1>Robotic Arm Studio</h1>
+    <button class="btn-estop" onclick="stopAll()">🛑 STOP ALL</button>
+  </header>
+
+  <div class="container">
+
+    <!-- 0. CALIBRATED (0°, 0°) STATUS & SYNC BAR -->
+    <div class="calib-bar">
+      <div class="calib-info">
+        <span>🎯 Calibrated Baseline:</span>
+        <span>Shoulder: <b id="dispCalibS" style="color:#58a6ff;">0.0°</b></span>
+        <span>•</span>
+        <span>Elbow: <b id="dispCalibE" style="color:#7ee787;">0.0°</b></span>
+      </div>
+      <div style="display:flex; gap:6px;">
+        <button class="btn-calib" onclick="setZeroReference()">📍 Reset to (0°, 0°)</button>
+        <button class="btn-calib btn-return" onclick="returnToZero()">🚀 Return to (0°, 0°)</button>
+      </div>
+    </div>
+
+    <!-- 1. ELBOW JOINT (HORIZONTAL SPRING JOG) -->
+    <div class="joint-card active-card">
+      <div class="joint-header">
+        <span>Elbow (Joint 2) <span style="font-size:0.75rem; color:#7ee787;">Ch 12</span></span>
+        <div style="display:flex; align-items:center; gap:8px;">
+          <span style="font-size:0.78rem; color:#7ee787;" id="statElbow">🛡️ Holding</span>
+          <span class="angle-badge" id="badgeElbow" style="color:#7ee787; border-color:#2ea043;">0.0°</span>
+        </div>
+      </div>
+
+      <div class="slider-box">
+        <div class="slider-labels">
+          <span style="color:#58a6ff;">◀ REVERSE (BACKWARD)</span>
+          <span style="color:#8b949e;">● CENTER (RELEASE TO HOLD)</span>
+          <span style="color:#7ee787;">FORWARD (AHEAD) ▶</span>
+        </div>
+        <input type="range" class="spring-slider" id="sliderElbow" min="-100" max="100" value="0">
+      </div>
+
+      <!-- Anti-Gravity Counter-Torque Tuning Box -->
+      <div class="hold-box">
+        <div class="hold-header">
+          <span>🛡️ Anti-Gravity Counter-Torque (Stops Sinking):</span>
+          <b id="lblHoldE" style="color:#7ee787;">8°</b>
+        </div>
+        <div class="hold-row">
+          <button class="btn-adj" onclick="adjHold('elbow', -1)">−</button>
+          <input type="range" class="hold-slider" id="holdElbow" min="0" max="25" value="8" oninput="setHoldPower('elbow', this.value)">
+          <button class="btn-adj" onclick="adjHold('elbow', 1)">+</button>
+          <button class="btn-invert-hold" onclick="toggleHoldDir('elbow')">⇄ Flip Hold Dir</button>
+        </div>
+        <div style="font-size:0.7rem; color:#8b949e;">
+          💡 If the arm slowly sinks down when released, tap <b>+</b>. If it slowly climbs, tap <b>−</b>.
+        </div>
+      </div>
+
+      <div class="joint-footer">
+        <span>Release knob anytime to hold</span>
+        <button class="btn-invert" onclick="toggleInv('elbow')">⇄ Flip Forward / Reverse</button>
+      </div>
+    </div>
+
+    <!-- 2. SHOULDER JOINT (HORIZONTAL SPRING JOG) -->
+    <div class="joint-card active-card">
+      <div class="joint-header">
+        <span>Shoulder (Joint 1) <span style="font-size:0.75rem; color:#58a6ff;">Ch 10</span></span>
+        <div style="display:flex; align-items:center; gap:8px;">
+          <span style="font-size:0.78rem; color:#58a6ff;" id="statShoulder">🛡️ Holding</span>
+          <span class="angle-badge" id="badgeShoulder">0.0°</span>
+        </div>
+      </div>
+
+      <div class="slider-box">
+        <div class="slider-labels">
+          <span style="color:#58a6ff;">◀ REVERSE (LOWER)</span>
+          <span style="color:#8b949e;">● CENTER (RELEASE TO HOLD)</span>
+          <span style="color:#7ee787;">FORWARD (RAISE) ▶</span>
+        </div>
+        <input type="range" class="spring-slider" id="sliderShoulder" min="-100" max="100" value="0">
+      </div>
+
+      <!-- Anti-Gravity Counter-Torque Tuning Box -->
+      <div class="hold-box">
+        <div class="hold-header">
+          <span>🛡️ Anti-Gravity Counter-Torque (Stops Sinking):</span>
+          <b id="lblHoldS" style="color:#58a6ff;">20°</b>
+        </div>
+        <div class="hold-row">
+          <button class="btn-adj" onclick="adjHold('shoulder', -1)">−</button>
+          <input type="range" class="hold-slider" id="holdShoulder" min="0" max="35" value="20" oninput="setHoldPower('shoulder', this.value)">
+          <button class="btn-adj" onclick="adjHold('shoulder', 1)">+</button>
+          <button class="btn-invert-hold" onclick="toggleHoldDir('shoulder')">⇄ Flip Hold Dir</button>
+        </div>
+        <div style="font-size:0.7rem; color:#8b949e;">
+          💡 Shoulder carries heavy load: tap <b>+</b> until it stays completely frozen in mid-air.
+        </div>
+      </div>
+
+      <div class="joint-footer">
+        <span>Release knob anytime to hold</span>
+        <button class="btn-invert" onclick="toggleInv('shoulder')">⇄ Flip Forward / Reverse</button>
+      </div>
+    </div>
+
+    <!-- 3. BASE TURNTABLE (HORIZONTAL SPRING JOG) -->
+    <div class="joint-card">
+      <div class="joint-header">
+        <span>Base (Turntable) <span style="font-size:0.75rem; color:#8b949e;">Ch 11</span></span>
+        <span class="joint-status" id="statBase">⏹ Stopped</span>
+      </div>
+
+      <div class="slider-box">
+        <div class="slider-labels">
+          <span style="color:#58a6ff;">◀ ROTATE LEFT</span>
+          <span style="color:#8b949e;">● CENTER (RELEASE TO STOP)</span>
+          <span style="color:#7ee787;">ROTATE RIGHT ▶</span>
+        </div>
+        <input type="range" class="spring-slider" id="sliderBase" min="-100" max="100" value="0">
+      </div>
+
+      <div class="joint-footer">
+        <span>Drag right/left, release to stop</span>
+        <button class="btn-invert" onclick="toggleInv('base')">⇄ Flip Left / Right</button>
+      </div>
+    </div>
+
+    <!-- 4. CLAW (HORIZONTAL SPRING JOG + PRESETS) -->
+    <div class="joint-card">
+      <div class="joint-header">
+        <span>Claw (Gripper) <span style="font-size:0.75rem; color:#7ee787;">Ch 13 • SG90</span></span>
+        <span class="joint-status" id="statClaw">Resting</span>
+      </div>
+
+      <div class="slider-box">
+        <div class="slider-labels">
+          <span style="color:#58a6ff;">◀ OPEN CLAW</span>
+          <span style="color:#8b949e;">● CENTER (HOLD)</span>
+          <span style="color:#7ee787;">CLOSE / GRIP ▶</span>
+        </div>
+        <input type="range" class="spring-slider" id="sliderClaw" min="-100" max="100" value="0">
+      </div>
+
+      <div style="display:flex; gap:6px; flex-wrap:wrap;">
+        <button class="btn-action btn-open" onclick="setClaw(15)">Open (15°)</button>
+        <button class="btn-action btn-grip" onclick="setClaw(60)">Grip (60°)</button>
+        <button class="btn-action btn-grip" style="background:#1f6feb;" onclick="setClaw(100)">Firm (100°)</button>
+        <button class="btn-action btn-grip" style="background:#8957e5;" onclick="setClaw(140)">Strong (140°)</button>
+        <button class="btn-action btn-grip" style="background:#da3633;" onclick="setClaw(160)">Max (160°)</button>
+        <button class="btn-action btn-relax" onclick="relaxClaw()">💤 Relax</button>
+      </div>
+    </div>
+
+  </div>
+
+  <script>
+    let angles   = { shoulder: 0.0, elbow: 0.0 };
+    let invState = { shoulder: true, elbow: true, base: false };
+    let holdPwr  = { shoulder: 20, elbow: 8 };
+
+    function updateAnglesUI() {
+      document.getElementById('badgeShoulder').innerText = angles.shoulder.toFixed(1) + "°";
+      document.getElementById('badgeElbow').innerText    = angles.elbow.toFixed(1) + "°";
+      document.getElementById('dispCalibS').innerText     = angles.shoulder.toFixed(1) + "°";
+      document.getElementById('dispCalibE').innerText     = angles.elbow.toFixed(1) + "°";
+    }
+
+    // Setup Horizontal Spring-Loaded Slider
+    function setupSpringSlider(joint, sliderId, statusId, defaultHoldText) {
+      const slider = document.getElementById(sliderId);
+      const status = document.getElementById(statusId);
+      let isDragging = false;
+      let lastSendTime = 0;
+      let lastVal = 0;
+
+      function sendJog(val) {
+        fetch(`/jog?j=${joint}&v=${val}`);
+      }
+
+      function onInput() {
+        isDragging = true;
+        const val = parseInt(slider.value);
+        lastVal = val;
+        if (val > 0) {
+          status.innerText = `▶ FORWARD (${val}%)`;
+          status.style.color = '#7ee787';
+        } else if (val < 0) {
+          status.innerText = `◀ REVERSE (${Math.abs(val)}%)`;
+          status.style.color = '#58a6ff';
+        } else {
+          status.innerText = defaultHoldText;
+          status.style.color = '#7ee787';
+        }
+
+        const now = Date.now();
+        if (now - lastSendTime >= 40) {
+          lastSendTime = now;
+          sendJog(val);
+        }
+      }
+
+      function onRelease() {
+        if (!isDragging && slider.value == 0) return;
+        isDragging = false;
+        slider.value = 0;
+        status.innerText = defaultHoldText;
+        status.style.color = '#7ee787';
+        sendJog(0); // Snap back to center & hold immediately!
+      }
+
+      slider.addEventListener('input', onInput);
+      slider.addEventListener('change', onRelease);
+      slider.addEventListener('mouseup', onRelease);
+      slider.addEventListener('touchend', onRelease);
+      slider.addEventListener('touchcancel', onRelease);
+      slider.addEventListener('mouseleave', () => { if (isDragging) onRelease(); });
+    }
+
+    // Attach spring sliders for all joints
+    setupSpringSlider('elbow',    'sliderElbow',    'statElbow',    '🛡️ Holding');
+    setupSpringSlider('shoulder', 'sliderShoulder', 'statShoulder', '🛡️ Holding');
+    setupSpringSlider('base',     'sliderBase',     'statBase',     '⏹ Stopped');
+    setupSpringSlider('claw',     'sliderClaw',     'statClaw',     '⏹ Holding');
+
+    // Reset current position as 0.0° / 0.0°
+    function setZeroReference() {
+      angles.shoulder = 0.0;
+      angles.elbow    = 0.0;
+      updateAnglesUI();
+      fetch('/setzero').then(() => {
+        alert("✅ CALIBRATED!\nCurrent arm position is now saved as:\n• Shoulder = 0.0°\n• Elbow = 0.0°");
+      });
+    }
+
+    // Return arm back to 0.0° / 0.0°
+    function returnToZero() {
+      fetch('/returntozero').then(() => {
+        angles.shoulder = 0.0;
+        angles.elbow    = 0.0;
+        updateAnglesUI();
+      });
+    }
+
+    // Poll live angles from ESP32 every 250ms
+    setInterval(() => {
+      fetch('/getangles')
+        .then(r => r.json())
+        .then(data => {
+          angles.shoulder = data.s;
+          angles.elbow    = data.e;
+          updateAnglesUI();
+        })
+        .catch(() => {});
+    }, 250);
+
+    // Holding power adjustment
+    function setHoldPower(joint, val) {
+      const v = parseFloat(val);
+      holdPwr[joint] = v;
+      if (joint === 'elbow') {
+        document.getElementById('lblHoldE').innerText = v + "°";
+      } else {
+        document.getElementById('lblHoldS').innerText = v + "°";
+      }
+      fetch(`/setholding?j=${joint}&pwr=${v}`);
+    }
+
+    function adjHold(joint, delta) {
+      let val = holdPwr[joint] + delta;
+      if (val < 0) val = 0;
+      if (val > 35) val = 35;
+      const slider = document.getElementById(joint === 'shoulder' ? 'holdShoulder' : 'holdElbow');
+      slider.value = val;
+      setHoldPower(joint, val);
+    }
+
+    function toggleHoldDir(joint) {
+      fetch(`/toggleholddir?j=${joint}`).then(r => r.text()).then(txt => {
+        alert(joint.toUpperCase() + " Hold Direction: " + txt);
+      });
+    }
+
+    function toggleInv(joint) {
+      invState[joint] = !invState[joint];
+      fetch(`/setinv?j=${joint}&inv=${invState[joint] ? 1 : 0}`);
+      alert("Direction flipped for " + joint.toUpperCase() + "!");
+    }
+
+    function stopAll() {
+      fetch('/stopall');
+      document.getElementById('sliderElbow').value = 0;
+      document.getElementById('sliderShoulder').value = 0;
+      document.getElementById('sliderBase').value = 0;
+      document.getElementById('sliderClaw').value = 0;
+      document.getElementById('statElbow').innerText = "⏹ Stopped";
+      document.getElementById('statShoulder').innerText = "⏹ Stopped";
+      document.getElementById('statBase').innerText = "⏹ Stopped";
+      document.getElementById('statClaw').innerText = "Resting";
+    }
+
+    function setClaw(val) {
+      document.getElementById('statClaw').innerText = val + "°";
+      fetch(`/claw?g=${val}`);
+    }
+
+    function relaxClaw() {
+      document.getElementById('statClaw').innerText = "Resting";
+      fetch('/claw?detach=1');
+    }
+
+    updateAnglesUI();
+  </script>
+</body>
+</html>
+)rawliteral";
+
+// ==========================================
+// HTTP SERVER ROUTING
+// ==========================================
+void handleRoot() {
+  server.send(200, "text/html", INDEX_HTML);
+}
+
+// Return current tracked angles to web dashboard
+void handleGetAngles() {
+  String json = "{\"s\":" + String(curShoulderAngle, 1) + ",\"e\":" + String(curElbowAngle, 1) + "}";
+  server.send(200, "application/json", json);
+}
+
+// Reset current position as 0.0° / 0.0°
+void handleSetZero() {
+  curShoulderAngle = 0.0f;
+  curElbowAngle    = 0.0f;
+  saveCalibrationZero();
+  server.send(200, "text/plain", "OK");
+}
+
+// Return arm back to (0°, 0°)
+void handleReturnToZero() {
+  // Move Shoulder to 0
+  if (fabs(curShoulderAngle) > 0.5f) {
+    int dir = (curShoulderAngle > 0) ? -1 : 1;
+    autoDirS = invShoulder ? -dir : dir;
+    autoDurationS = (unsigned long)(fabs(curShoulderAngle) * msPerDegShoulder);
+    autoStartTimeS = millis();
+    autoMovingShoulder = true;
+    curShoulderAngle = 0.0f;
+  }
+  // Move Elbow to 0
+  if (fabs(curElbowAngle) > 0.5f) {
+    int dir = (curElbowAngle > 0) ? -1 : 1;
+    autoDirE = invElbow ? -dir : dir;
+    autoDurationE = (unsigned long)(fabs(curElbowAngle) * msPerDegElbow);
+    autoStartTimeE = millis();
+    autoMovingElbow = true;
+    curElbowAngle = 0.0f;
+  }
+  saveCalibrationZero();
+  server.send(200, "text/plain", "OK");
+}
+
+// Handle Spring Slider Jog (/jog?j=elbow&v=50)
+void handleJog() {
+  if (server.hasArg("j") && server.hasArg("v")) {
+    String j = server.arg("j");
+    float v = server.arg("v").toFloat() / 100.0f; // Range: -1.0 to +1.0
+    v = constrain(v, -1.0f, 1.0f);
+    allRelaxed = false;
+
+    if (fabs(v) < 0.02f) {
+      // RELEASED IN CENTER: Engage Anti-Gravity Hold Immediately!
+      if (j == "elbow") {
+        targetSpeed[chElbow]   = 0.0f;
+        smoothedSpeed[chElbow] = 0.0f;
+        autoMovingElbow        = false;
+        setServoAngle(chElbow, getElbowHoldAngle());
+      } else if (j == "shoulder") {
+        targetSpeed[chShoulder]   = 0.0f;
+        smoothedSpeed[chShoulder] = 0.0f;
+        autoMovingShoulder        = false;
+        setServoAngle(chShoulder, getShoulderHoldAngle());
+      } else if (j == "base") {
+        targetSpeed[chBase]   = 0.0f;
+        smoothedSpeed[chBase] = 0.0f;
+        setServoAngle(chBase, 90.0f);
+        detachServo(chBase);
+      } else if (j == "claw") {
+        clawJogSpeed = 0.0f;
+      }
+    } else {
+      // DRAGGING: Set speed proportionally
+      if (j == "elbow") {
+        autoMovingElbow = false;
+        targetSpeed[chElbow] = v;
+      } else if (j == "shoulder") {
+        autoMovingShoulder = false;
+        targetSpeed[chShoulder] = v;
+      } else if (j == "base") {
+        targetSpeed[chBase] = v;
+      } else if (j == "claw") {
+        clawJogSpeed = v;
+      }
+    }
+  }
+  server.send(200, "text/plain", "OK");
+}
+
+void handleSetHolding() {
+  String j = server.hasArg("j") ? server.arg("j") : "shoulder";
+  if (server.hasArg("pwr")) {
+    float pwr = server.arg("pwr").toFloat();
+    allRelaxed = false;
+
+    prefs.begin("arm_cfg", false);
+    if (j == "elbow") {
+      elbowHoldPower = pwr;
+      prefs.putFloat("elbH", elbowHoldPower);
+      if (fabs(targetSpeed[chElbow]) < 0.05f) {
+        setServoAngle(chElbow, getElbowHoldAngle());
+      }
+    } else {
+      shoulderHoldPower = pwr;
+      prefs.putFloat("shldH", shoulderHoldPower);
+      if (fabs(targetSpeed[chShoulder]) < 0.05f) {
+        setServoAngle(chShoulder, getShoulderHoldAngle());
+      }
+    }
+    prefs.end();
+  }
+  server.send(200, "text/plain", "OK");
+}
+
+void handleToggleHoldDir() {
+  String j = server.hasArg("j") ? server.arg("j") : "shoulder";
+  prefs.begin("arm_cfg", false);
+  if (j == "elbow") {
+    holdDirElbowInverted = !holdDirElbowInverted;
+    prefs.putBool("hdEInv", holdDirElbowInverted);
+    if (fabs(targetSpeed[chElbow]) < 0.05f) setServoAngle(chElbow, getElbowHoldAngle());
+    prefs.end();
+    server.send(200, "text/plain", holdDirElbowInverted ? "Inverted (Down)" : "Standard (Up)");
+  } else {
+    holdDirInverted = !holdDirInverted;
+    prefs.putBool("hdInv", holdDirInverted);
+    if (fabs(targetSpeed[chShoulder]) < 0.05f) setServoAngle(chShoulder, getShoulderHoldAngle());
+    prefs.end();
+    server.send(200, "text/plain", holdDirInverted ? "Inverted (Down)" : "Standard (Up)");
+  }
+}
+
+void handleSetInv() {
+  if (server.hasArg("j") && server.hasArg("inv")) {
+    String j = server.arg("j");
+    bool inv = server.arg("inv") == "1";
+    prefs.begin("arm_cfg", false);
+    if (j == "base") { invBase = inv; prefs.putBool("inB", inv); }
+    else if (j == "shoulder") { 
+      invShoulder = inv; 
+      prefs.putBool("inS", inv); 
+      if (fabs(targetSpeed[chShoulder]) < 0.05f) setServoAngle(chShoulder, getShoulderHoldAngle());
+    }
+    else if (j == "elbow") { 
+      invElbow = inv; 
+      prefs.putBool("inE", inv); 
+      if (fabs(targetSpeed[chElbow]) < 0.05f) setServoAngle(chElbow, getElbowHoldAngle());
+    }
+    prefs.end();
+  }
+  server.send(200, "text/plain", "OK");
+}
+
+void handleStopAll() {
+  stopAllMotors();
+  server.send(200, "text/plain", "STOPPED");
+}
+
+void handleClaw() {
+  if (server.hasArg("detach")) {
+    detachServo(chGripper);
+    gripperAttached = false;
+  } else if (server.hasArg("g")) {
+    gripperAttached = true;
+    targetGripper = constrain(server.arg("g").toFloat(), minGripper, maxGripper);
+    setServoAngle(chGripper, targetGripper);
+  }
+  server.send(200, "text/plain", "OK");
+}
+
+// ==========================================
+// ARDUINO SETUP
+// ==========================================
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+  Serial.println("\n=== CALIBRATED 0°/0° ROBOTIC ARM CONTROLLER ===");
+
+  loadSettings();
+
+  Wire.begin(21, 22);
+  pwm.begin();
+  pwm.setOscillatorFrequency(27000000);
+  pwm.setPWMFreq(SERVO_FREQ);
+  delay(100);
+
+  // Initialize Shoulder and Elbow with active anti-gravity counter-torque
+  setServoAngle(chShoulder, getShoulderHoldAngle());
+  setServoAngle(chElbow, getElbowHoldAngle());
+
+  // Stop Base and Claw at boot
+  detachServo(chBase);
+  detachServo(chGripper);
+  gripperAttached = false;
+
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(ssid, password);
+  IPAddress IP = WiFi.softAPIP();
+  Serial.print("Access Point: ");
+  Serial.println(ssid);
+  Serial.print("URL: http://");
+  Serial.println(IP);
+
+  server.on("/", handleRoot);
+  server.on("/getangles", handleGetAngles);
+  server.on("/setzero", handleSetZero);
+  server.on("/returntozero", handleReturnToZero);
+  server.on("/jog", handleJog);
+  server.on("/setholding", handleSetHolding);
+  server.on("/toggleholddir", handleToggleHoldDir);
+  server.on("/setinv", handleSetInv);
+  server.on("/stopall", handleStopAll);
+  server.on("/claw", handleClaw);
+  server.begin();
+  Serial.println("Server started!");
+}
+
+// ==========================================
+// ARDUINO LOOP (SMOOTH RATE-CONTROLLED ENGINE)
+// ==========================================
+void loop() {
+  server.handleClient();
+
+  if (allRelaxed) return;
+
+  unsigned long now = millis();
+
+  if (now - lastLoopUpdate >= 20) {
+    lastLoopUpdate = now;
+
+    // Smooth speed filter (exponential low-pass for silky acceleration/deceleration)
+    for (int i = 0; i < 16; i++) {
+      smoothedSpeed[i] = (smoothedSpeed[i] * 0.65f) + (targetSpeed[i] * 0.35f);
+      if (fabs(targetSpeed[i]) < 0.02f && fabs(smoothedSpeed[i]) < 0.03f) {
+        smoothedSpeed[i] = 0.0f;
+      }
+    }
+
+    // 1. ELBOW (MG996R 360°)
+    if (autoMovingElbow) {
+      if (now - autoStartTimeE >= autoDurationE) {
+        autoMovingElbow = false;
+        setServoAngle(chElbow, getElbowHoldAngle());
+      } else {
+        setServoAngle(chElbow, 90.0f + (autoDirE * 22.0f));
+      }
+    } else if (fabs(smoothedSpeed[chElbow]) > 0.02f) {
+      int effDir = invElbow ? -1 : 1;
+      float offset = effDir * smoothedSpeed[chElbow] * maxSpeedElbow;
+      setServoAngle(chElbow, 90.0f + offset);
+      // Track angle relative to 0.0°
+      curElbowAngle += (smoothedSpeed[chElbow] * 3.4f);
+    } else {
+      // Released in center -> Lock into active anti-gravity hold!
+      setServoAngle(chElbow, getElbowHoldAngle());
+    }
+
+    // 2. SHOULDER (MG996R 360°)
+    if (autoMovingShoulder) {
+      if (now - autoStartTimeS >= autoDurationS) {
+        autoMovingShoulder = false;
+        setServoAngle(chShoulder, getShoulderHoldAngle());
+      } else {
+        setServoAngle(chShoulder, 90.0f + (autoDirS * 26.0f));
+      }
+    } else if (fabs(smoothedSpeed[chShoulder]) > 0.02f) {
+      int effDir = invShoulder ? -1 : 1;
+      float offset = effDir * smoothedSpeed[chShoulder] * maxSpeedShoulder;
+      setServoAngle(chShoulder, 90.0f + offset);
+      // Track angle relative to 0.0°
+      curShoulderAngle += (smoothedSpeed[chShoulder] * 3.4f);
+    } else {
+      // Released in center -> Lock into active anti-gravity hold!
+      setServoAngle(chShoulder, getShoulderHoldAngle());
+    }
+
+    // 3. BASE TURNTABLE (MG996R 360°)
+    if (fabs(smoothedSpeed[chBase]) > 0.02f) {
+      int effDir = invBase ? -1 : 1;
+      float offset = effDir * smoothedSpeed[chBase] * maxSpeedBase;
+      setServoAngle(chBase, 90.0f + offset);
+    } else {
+      setServoAngle(chBase, 90.0f);
+      detachServo(chBase);
+    }
+
+    // 4. CLAW (SG90 180° SERVO)
+    if (fabs(clawJogSpeed) > 0.05f) {
+      gripperAttached = true;
+      targetGripper += (clawJogSpeed * 1.5f);
+      targetGripper = constrain(targetGripper, minGripper, maxGripper);
+      setServoAngle(chGripper, targetGripper);
+    }
+
+    // Periodic holding angle refresh (every 400ms)
+    if (now - lastHoldRefresh >= 400) {
+      lastHoldRefresh = now;
+      if (!autoMovingShoulder && fabs(smoothedSpeed[chShoulder]) < 0.02f && !allRelaxed) {
+        setServoAngle(chShoulder, getShoulderHoldAngle());
+      }
+      if (!autoMovingElbow && fabs(smoothedSpeed[chElbow]) < 0.02f && !allRelaxed) {
+        setServoAngle(chElbow, getElbowHoldAngle());
+      }
+    }
+  }
+}
